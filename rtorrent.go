@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/autobrr/go-rtorrent/xmlrpc"
@@ -119,6 +120,42 @@ type Status struct {
 	Size           int
 }
 
+// TorrentDetails represents a torrent in rTorrent with its state and transfer figures, as GetTorrentDetails returns
+// it
+type TorrentDetails struct {
+	Hash string
+	Name string
+	// Label is d.custom1 as rTorrent stores it. ruTorrent stores it URL-encoded.
+	Label string
+	// Directory is d.directory: the torrent's own folder for a multi-file torrent, and the folder its file is in for a
+	// single-file torrent.
+	Directory string
+	// BasePath is d.base_path: the torrent's folder or single file. rTorrent only sets it while the torrent is open.
+	BasePath    string
+	IsMultiFile bool
+
+	Size           int
+	CompletedBytes int
+	DownRate       int
+	UpRate         int
+	UpTotal        int
+	Ratio          float64
+	// Peers are the connected peers that are still downloading the torrent, Seeds the ones that have all of it.
+	Peers int
+	Seeds int
+
+	// State is d.state: 0 when the torrent is stopped, 1 when it is started. A started torrent that is not active is
+	// paused.
+	State    int
+	IsOpen   bool
+	IsActive bool
+	Complete bool
+	// Hashing is d.hashing: 0 when the torrent is not being checked, otherwise the kind of check.
+	Hashing int
+	// Message is d.message: the last tracker or storage error of the torrent, empty for none.
+	Message string
+}
+
 // File represents a file in rTorrent
 type File struct {
 	Path string
@@ -175,6 +212,22 @@ const (
 	DStartedTime Field = "d.timestamp.started"
 	// DPriority represents the bandwidth priority of a "Downloading Item": 0 off, 1 low, 2 normal, 3 high
 	DPriority Field = "d.priority"
+	// DState represents whether a "Downloading Item" is started (1) or stopped (0)
+	DState Field = "d.state"
+	// DIsOpen represents whether the files of a "Downloading Item" are open
+	DIsOpen Field = "d.is_open"
+	// DIsMultiFile represents whether a "Downloading Item" has more than one file
+	DIsMultiFile Field = "d.is_multi_file"
+	// DHashing represents the hash check of a "Downloading Item": 0 for none, otherwise the kind of check
+	DHashing Field = "d.hashing"
+	// DMessage represents the last tracker or storage error of a "Downloading Item"
+	DMessage Field = "d.message"
+	// DUpTotal represents the total of uploaded bytes of the "Downloading Item"
+	DUpTotal Field = "d.up.total"
+	// DPeersAccounted represents the number of connected peers that are still downloading the "Downloading Item"
+	DPeersAccounted Field = "d.peers_accounted"
+	// DPeersComplete represents the number of connected peers that have all of the "Downloading Item"
+	DPeersComplete Field = "d.peers_complete"
 
 	// FPath represents the path of a "File Item"
 	FPath Field = "f.path"
@@ -210,9 +263,18 @@ func Command(cmd string, value string) *FieldValue {
 
 func (f *FieldValue) String() string {
 	if f.command {
-		return fmt.Sprintf("%s=\"%s\"", f.Field, f.Value)
+		return fmt.Sprintf("%s=%s", f.Field, quote(f.Value))
 	}
-	return fmt.Sprintf("%s.set=\"%s\"", f.Field, f.Value)
+	return fmt.Sprintf("%s.set=%s", f.Field, quote(f.Value))
+}
+
+// quoteEscaper escapes the characters rTorrent's command parser treats specially inside double quotes, where a
+// backslash escapes the character after it.
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+// quote puts value in double quotes for rTorrent's command parser.
+func quote(value string) string {
+	return `"` + quoteEscaper.Replace(value) + `"`
 }
 
 // Pretty returns a formatted string representing this Torrent
@@ -328,6 +390,32 @@ func (r *Client) add(ctx context.Context, cmd string, data []byte, extraArgs ...
 		return errors.Wrap(err, fmt.Sprintf("%s XMLRPC call failed", cmd))
 	}
 	return nil
+}
+
+// Call calls method with args, for a command this package has no method for. It returns the params of the response
+// as the xmlrpc package decodes them: rTorrent answers with a list of one value. A fault is returned as a
+// *xmlrpc.Fault error.
+func (r *Client) Call(ctx context.Context, method string, args ...interface{}) (interface{}, error) {
+	result, err := r.xmlrpcClient.Call(ctx, method, args...)
+	if err != nil {
+		return nil, errors.Wrap(err, fmt.Sprintf("%s XMLRPC call failed", method))
+	}
+	return result, nil
+}
+
+// Version returns the version of rTorrent, such as "0.9.8"
+func (r *Client) Version(ctx context.Context) (string, error) {
+	return r.callString(ctx, "system.client_version")
+}
+
+// DefaultDirectory returns the directory rTorrent saves a torrent in when none is set for it
+func (r *Client) DefaultDirectory(ctx context.Context) (string, error) {
+	return r.callString(ctx, "directory.default")
+}
+
+// ViewSize returns the number of torrents in the view
+func (r *Client) ViewSize(ctx context.Context, view View) (int, error) {
+	return r.callInt(ctx, "view.size", "", string(view))
 }
 
 // IP returns the IP reported by this Client instance
@@ -523,6 +611,89 @@ func (r *Client) GetStatus(ctx context.Context, t Torrent) (Status, error) {
 	return s, nil
 }
 
+// detailFields are the fields GetTorrentDetails requests for each torrent.
+var detailFields = []Field{
+	DHash, DName, DLabel, DDirectory, DBasePath, DIsMultiFile,
+	DSizeInBytes, DCompletedBytes, DDownRate, DUpRate, DUpTotal, DRatio, DPeersAccounted, DPeersComplete,
+	DState, DIsOpen, DIsActive, DComplete, DHashing, DMessage,
+}
+
+// GetTorrentDetails returns the torrents with the given hashes, in their order, from a single system.multicall
+// request. A hash rTorrent has no torrent for is left out. rTorrent caps the size of a request
+// (network.xmlrpc.size_limit), so split a long list of hashes over several calls.
+func (r *Client) GetTorrentDetails(ctx context.Context, hashes []string) ([]TorrentDetails, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+
+	params := make([][]interface{}, 0, len(hashes))
+	for _, hash := range hashes {
+		params = append(params, []interface{}{hash})
+	}
+	entries, err := r.multicallEntries(ctx, detailFields, params)
+	if err != nil {
+		return nil, err
+	}
+
+	torrents := make([]TorrentDetails, 0, len(hashes))
+	for i := range hashes {
+		values, err := entryValues(detailFields, entries[i*len(detailFields):(i+1)*len(detailFields)])
+		if isUnknownHash(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		fv := &fieldValues{fields: detailFields, values: values}
+		t := TorrentDetails{
+			Hash:           fv.stringValue(DHash),
+			Name:           fv.stringValue(DName),
+			Label:          fv.stringValue(DLabel),
+			Directory:      fv.stringValue(DDirectory),
+			BasePath:       fv.stringValue(DBasePath),
+			IsMultiFile:    fv.intValue(DIsMultiFile) > 0,
+			Size:           fv.intValue(DSizeInBytes),
+			CompletedBytes: fv.intValue(DCompletedBytes),
+			DownRate:       fv.intValue(DDownRate),
+			UpRate:         fv.intValue(DUpRate),
+			UpTotal:        fv.intValue(DUpTotal),
+			Ratio:          float64(fv.intValue(DRatio)) / float64(1000),
+			Peers:          fv.intValue(DPeersAccounted),
+			Seeds:          fv.intValue(DPeersComplete),
+			State:          fv.intValue(DState),
+			IsOpen:         fv.intValue(DIsOpen) > 0,
+			IsActive:       fv.intValue(DIsActive) > 0,
+			Complete:       fv.intValue(DComplete) > 0,
+			Hashing:        fv.intValue(DHashing),
+			Message:        fv.stringValue(DMessage),
+		}
+		if fv.err != nil {
+			return nil, errors.Wrap(fv.err, "system.multicall XMLRPC call failed")
+		}
+		torrents = append(torrents, t)
+	}
+	return torrents, nil
+}
+
+// isUnknownHash reports whether err is rTorrent's fault for a hash it has no torrent for. rTorrent 0.9 says "Could not
+// find info-hash.", later versions "invalid parameters: info-hash not found".
+func isUnknownHash(err error) bool {
+	var fault *xmlrpc.Fault
+	if !errors.As(err, &fault) {
+		return false
+	}
+	return strings.Contains(fault.Message, "Could not find info-hash") || strings.Contains(fault.Message, "info-hash not found")
+}
+
+// TrackerAnnounce has rTorrent announce the torrent with the given hash to its trackers now
+func (r *Client) TrackerAnnounce(ctx context.Context, hash string) error {
+	_, err := r.xmlrpcClient.Call(ctx, "d.tracker_announce", hash)
+	if err != nil {
+		return errors.Wrap(err, "d.tracker_announce XMLRPC call failed")
+	}
+	return nil
+}
+
 // StartTorrent starts the torrent
 func (r *Client) StartTorrent(ctx context.Context, t Torrent) error {
 	_, err := r.xmlrpcClient.Call(ctx, "d.start", t.Hash)
@@ -650,24 +821,45 @@ type multicallEntry struct {
 
 // multicall calls the command of every field with params in a single system.multicall request.
 func (r *Client) multicall(ctx context.Context, fields []Field, params ...interface{}) (*fieldValues, error) {
-	calls := make([]interface{}, 0, len(fields))
-	for _, f := range fields {
-		calls = append(calls, multicallEntry{MethodName: f.Cmd(), Params: params})
+	entries, err := r.multicallEntries(ctx, fields, [][]interface{}{params})
+	if err != nil {
+		return nil, err
+	}
+	values, err := entryValues(fields, entries)
+	if err != nil {
+		return nil, err
+	}
+	return &fieldValues{fields: fields, values: values}, nil
+}
+
+// multicallEntries calls the command of every field with each of params in a single system.multicall request. It
+// returns the entry of every call: the fields with the first params, then with the next.
+func (r *Client) multicallEntries(ctx context.Context, fields []Field, params [][]interface{}) ([]interface{}, error) {
+	calls := make([]interface{}, 0, len(fields)*len(params))
+	for _, p := range params {
+		for _, f := range fields {
+			calls = append(calls, multicallEntry{MethodName: f.Cmd(), Params: p})
+		}
 	}
 	result, err := r.xmlrpcClient.Call(ctx, "system.multicall", calls)
 	if err != nil {
 		return nil, errors.Wrap(err, "system.multicall XMLRPC call failed")
 	}
-	results, err := singleList(result)
+	entries, err := singleList(result)
 	if err != nil {
 		return nil, errors.Wrap(err, "system.multicall XMLRPC call failed")
 	}
-	if len(results) != len(fields) {
-		return nil, errors.Errorf("system.multicall XMLRPC call failed: got %d results for %d calls", len(results), len(fields))
+	if len(entries) != len(calls) {
+		return nil, errors.Errorf("system.multicall XMLRPC call failed: got %d results for %d calls", len(entries), len(calls))
 	}
+	return entries, nil
+}
 
+// entryValues returns the value in the system.multicall entry of each field, or the first fault as an error that
+// wraps a *xmlrpc.Fault.
+func entryValues(fields []Field, entries []interface{}) ([]interface{}, error) {
 	values := make([]interface{}, len(fields))
-	for i, entry := range results {
+	for i, entry := range entries {
 		if fault, ok := entry.(map[string]interface{}); ok {
 			code, _ := fault["faultCode"].(int)
 			msg, _ := fault["faultString"].(string)
@@ -679,7 +871,7 @@ func (r *Client) multicall(ctx context.Context, fields []Field, params ...interf
 		}
 		values[i] = v
 	}
-	return &fieldValues{fields: fields, values: values}, nil
+	return values, nil
 }
 
 // single returns the only value of a response, rTorrent returns every result as a list of params.

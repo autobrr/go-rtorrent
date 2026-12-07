@@ -50,7 +50,7 @@ func (fs *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if method == "system.multicall" {
 		resp = fs.multicall(params)
 	} else {
-		resp = fs.response(method)
+		resp = fs.response(method, params)
 	}
 
 	var args []interface{}
@@ -67,10 +67,16 @@ func (fs *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // noParams makes the fake server answer with a response that has no params at all.
 type noParams struct{}
 
-func (fs *fakeServer) response(method string) interface{} {
+// byParams makes the fake server answer a call with the response for its params.
+type byParams func(params []interface{}) interface{}
+
+func (fs *fakeServer) response(method string, params []interface{}) interface{} {
 	resp, ok := fs.responses[method]
 	if !ok {
 		return xmlrpc.Fault{Code: -506, Message: "method '" + method + "' not defined"}
+	}
+	if answer, ok := resp.(byParams); ok {
+		return answer(params)
 	}
 	return resp
 }
@@ -95,8 +101,9 @@ func (fs *fakeServer) multicall(params []interface{}) interface{} {
 	for _, c := range calls {
 		m, _ := c.(map[string]interface{})
 		method, _ := m["methodName"].(string)
+		callParams, _ := m["params"].([]interface{})
 
-		switch resp := fs.response(method).(type) {
+		switch resp := fs.response(method, callParams).(type) {
 		case xmlrpc.Fault:
 			results = append(results, map[string]interface{}{"faultCode": resp.Code, "faultString": resp.Message})
 		case noParams:
@@ -117,6 +124,9 @@ func TestFieldValue_String(t *testing.T) {
 		{name: "set value", fv: DLabel.SetValue("tv"), want: `d.custom1.set="tv"`},
 		{name: "priority", fv: DPriority.SetValue("3"), want: `d.priority.set="3"`},
 		{name: "command", fv: Command("view.set_visible", "rat_1"), want: `view.set_visible="rat_1"`},
+		{name: "quote", fv: DDirectory.SetValue(`/data/"quoted"`), want: `d.directory.set="/data/\"quoted\""`},
+		{name: "backslash", fv: DLabel.SetValue(`a\b`), want: `d.custom1.set="a\\b"`},
+		{name: "command quote", fv: Command("d.directory.set", `/data/a"b`), want: `d.directory.set="/data/a\"b"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -612,4 +622,165 @@ func TestClient_Multicall_MethodNameFirst(t *testing.T) {
 			require.True(t, strings.HasPrefix(strings.TrimSpace(s), "<member><name>methodName</name>"), "call struct starts with %.60q", s)
 		}
 	}
+}
+
+func TestClient_SystemCommands(t *testing.T) {
+	client, fs := newFakeServer(t, map[string]interface{}{
+		"system.client_version": "0.9.8",
+		"directory.default":     "/downloads/temp/",
+		"view.size":             2,
+	})
+	ctx := context.Background()
+
+	version, err := client.Version(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "0.9.8", version)
+
+	dir, err := client.DefaultDirectory(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "/downloads/temp/", dir)
+
+	size, err := client.ViewSize(ctx, ViewMain)
+	require.NoError(t, err)
+	require.Equal(t, 2, size)
+
+	require.Equal(t, []call{
+		{method: "system.client_version", params: []interface{}{}},
+		{method: "directory.default", params: []interface{}{}},
+		{method: "view.size", params: []interface{}{"", "main"}},
+	}, fs.calls)
+}
+
+func TestClient_TrackerAnnounce(t *testing.T) {
+	client, fs := newFakeServer(t, map[string]interface{}{"d.tracker_announce": 0})
+
+	require.NoError(t, client.TrackerAnnounce(context.Background(), "HASH1"))
+	require.Equal(t, []call{{method: "d.tracker_announce", params: []interface{}{"HASH1"}}}, fs.calls)
+}
+
+func TestClient_Call(t *testing.T) {
+	client, fs := newFakeServer(t, map[string]interface{}{"d.views": []interface{}{"rat_1"}})
+
+	result, err := client.Call(context.Background(), "d.views", "HASH1")
+	require.NoError(t, err)
+	require.Equal(t, []interface{}{[]interface{}{"rat_1"}}, result)
+	require.Equal(t, []call{{method: "d.views", params: []interface{}{"HASH1"}}}, fs.calls)
+
+	_, err = client.Call(context.Background(), "d.unknown", "HASH1")
+	require.ErrorContains(t, err, "d.unknown XMLRPC call failed")
+
+	var fault *xmlrpc.Fault
+	require.True(t, errors.As(err, &fault))
+	require.Equal(t, -506, fault.Code)
+}
+
+// detailResponses answers the calls of GetTorrentDetails for the torrents in values, by hash and field. A hash with no
+// values gets the fault for an unknown hash.
+func detailResponses(unknown xmlrpc.Fault, values map[string]map[string]interface{}) map[string]interface{} {
+	responses := make(map[string]interface{}, len(detailFields))
+	for _, f := range detailFields {
+		field := string(f)
+		responses[field] = byParams(func(params []interface{}) interface{} {
+			hash, _ := params[0].(string)
+			torrent, ok := values[hash]
+			if !ok {
+				return unknown
+			}
+			return torrent[field]
+		})
+	}
+	return responses
+}
+
+func TestClient_GetTorrentDetails(t *testing.T) {
+	one := map[string]interface{}{
+		"d.hash": "HASH1", "d.name": "Heat.1995.1080p.mkv", "d.custom1": "movies%20hd",
+		"d.directory": "/downloads", "d.base_path": "/downloads/Heat.1995.1080p.mkv", "d.is_multi_file": 0,
+		"d.size_bytes": 1000, "d.completed_bytes": 250, "d.down.rate": 50, "d.up.rate": 5, "d.up.total": 100,
+		"d.ratio": 400, "d.peers_accounted": 3, "d.peers_complete": 7,
+		"d.state": 1, "d.is_open": 1, "d.is_active": 1, "d.complete": 0, "d.hashing": 0, "d.message": "",
+	}
+	two := map[string]interface{}{
+		"d.hash": "HASH2", "d.name": "Heat.1995.2160p", "d.custom1": "",
+		"d.directory": "/downloads/Heat.1995.2160p", "d.base_path": "", "d.is_multi_file": 1,
+		"d.size_bytes": 2000, "d.completed_bytes": 2000, "d.down.rate": 0, "d.up.rate": 0, "d.up.total": 0,
+		"d.ratio": 0, "d.peers_accounted": 0, "d.peers_complete": 0,
+		"d.state": 0, "d.is_open": 0, "d.is_active": 0, "d.complete": 1, "d.hashing": 0, "d.message": "Tracker: [Unregistered torrent]",
+	}
+	want := []TorrentDetails{
+		{
+			Hash: "HASH1", Name: "Heat.1995.1080p.mkv", Label: "movies%20hd",
+			Directory: "/downloads", BasePath: "/downloads/Heat.1995.1080p.mkv",
+			Size: 1000, CompletedBytes: 250, DownRate: 50, UpRate: 5, UpTotal: 100, Ratio: 0.4, Peers: 3, Seeds: 7,
+			State: 1, IsOpen: true, IsActive: true,
+		},
+		{
+			Hash: "HASH2", Name: "Heat.1995.2160p", Directory: "/downloads/Heat.1995.2160p", IsMultiFile: true,
+			Size: 2000, CompletedBytes: 2000, Complete: true, Message: "Tracker: [Unregistered torrent]",
+		},
+	}
+
+	unknownHashFaults := map[string]xmlrpc.Fault{
+		"rtorrent 0.9":  {Code: -501, Message: "Could not find info-hash."},
+		"rtorrent 0.15": {Code: -500, Message: "invalid parameters: info-hash not found"},
+	}
+	for name, unknown := range unknownHashFaults {
+		t.Run(name, func(t *testing.T) {
+			client, fs := newFakeServer(t, detailResponses(unknown, map[string]map[string]interface{}{"HASH1": one, "HASH2": two}))
+
+			torrents, err := client.GetTorrentDetails(context.Background(), []string{"HASH2", "MISSING", "HASH1"})
+			require.NoError(t, err)
+			require.Equal(t, []TorrentDetails{want[1], want[0]}, torrents)
+
+			require.Len(t, fs.calls, 1)
+			require.Equal(t, "system.multicall", fs.calls[0].method)
+
+			var methods []string
+			for _, f := range detailFields {
+				methods = append(methods, string(f))
+			}
+			var calls []interface{}
+			for _, hash := range []string{"HASH2", "MISSING", "HASH1"} {
+				calls = append(calls, multicallParams(hash, methods...)...)
+			}
+			require.Equal(t, []interface{}{calls}, fs.calls[0].params)
+		})
+	}
+
+	t.Run("no hashes", func(t *testing.T) {
+		client, fs := newFakeServer(t, nil)
+
+		torrents, err := client.GetTorrentDetails(context.Background(), nil)
+		require.NoError(t, err)
+		require.Empty(t, torrents)
+		require.Empty(t, fs.calls)
+	})
+
+	t.Run("other fault", func(t *testing.T) {
+		responses := detailResponses(unknownHashFaults["rtorrent 0.9"], map[string]map[string]interface{}{"HASH1": one})
+		responses["d.hashing"] = xmlrpc.Fault{Code: -506, Message: "method 'd.hashing' not defined"}
+		client, _ := newFakeServer(t, responses)
+
+		_, err := client.GetTorrentDetails(context.Background(), []string{"HASH1"})
+		require.ErrorContains(t, err, "d.hashing XMLRPC call failed: -506: method 'd.hashing' not defined")
+	})
+
+	t.Run("wrong type", func(t *testing.T) {
+		wrong := map[string]interface{}{}
+		for k, v := range one {
+			wrong[k] = v
+		}
+		wrong["d.state"] = "started"
+		client, _ := newFakeServer(t, detailResponses(unknownHashFaults["rtorrent 0.9"], map[string]map[string]interface{}{"HASH1": wrong}))
+
+		_, err := client.GetTorrentDetails(context.Background(), []string{"HASH1"})
+		require.ErrorContains(t, err, "d.state")
+	})
+
+	t.Run("too few entries", func(t *testing.T) {
+		client, _ := newFakeServer(t, map[string]interface{}{"system.multicall": []interface{}{[]interface{}{"HASH1"}}})
+
+		_, err := client.GetTorrentDetails(context.Background(), []string{"HASH1"})
+		require.ErrorContains(t, err, "got 1 results for 20 calls")
+	})
 }
