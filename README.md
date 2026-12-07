@@ -11,13 +11,16 @@ Fork of [github.com/mrobinsn/go-rtorrent](github.com/mrobinsn/go-rtorrent).
 [GoDoc](https://godoc.org/github.com/mrobinsn/go-rtorrent/rtorrent)
 
 ## Features
-- Get IP, Name, Up/Down totals
-- Get torrents within a view
+- Get IP, Name, Version, default directory, Up/Down totals
+- Get torrents within a view, and the number of torrents in a view
 - Get torrent by hash
+- Get the state and transfer details of many torrents by hash in one request
 - Get files for torrents
 - Set the label on a torrent
 - Add a torrent by URL or by metadata
-- Delete a torrent (including files)
+- Announce a torrent to its trackers
+- Delete a torrent (rTorrent leaves its files in place)
+- Call any other rTorrent command
 
 ## Installation
 To install the package, run `go get github.com/autobrr/go-rtorrent`

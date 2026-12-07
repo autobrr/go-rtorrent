@@ -4,6 +4,7 @@ package rtorrent
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,18 @@ func TestRTorrent(t *testing.T) {
 		name, err := client.Name(ctx)
 		require.NoError(t, err)
 		require.NotEmpty(t, name)
+	})
+
+	t.Run("get version", func(t *testing.T) {
+		version, err := client.Version(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, `^\d+\.\d+\.\d+`, version)
+	})
+
+	t.Run("get default directory", func(t *testing.T) {
+		dir, err := client.DefaultDirectory(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "/downloads/temp/", dir)
 	})
 
 	t.Run("down total", func(t *testing.T) {
@@ -68,6 +81,10 @@ func TestRTorrent(t *testing.T) {
 		torrents, err := client.GetTorrents(ctx, ViewMain)
 		require.NoError(t, err)
 		require.Empty(t, torrents, "expected no torrents to be added yet")
+
+		size, err := client.ViewSize(ctx, ViewMain)
+		require.NoError(t, err)
+		require.Zero(t, size)
 	})
 
 	t.Run("add by url", func(t *testing.T) {
@@ -207,13 +224,40 @@ func TestRTorrent(t *testing.T) {
 			requireFiles(t, client, torrent)
 		})
 
+		t.Run("get details", func(t *testing.T) {
+			size, err := client.ViewSize(ctx, ViewMain)
+			require.NoError(t, err)
+			require.Equal(t, 1, size)
+
+			var details []TorrentDetails
+			waitFor(t, "torrent to open", func() (bool, error) {
+				details, err = client.GetTorrentDetails(ctx, []string{strings.ToLower(download.Hash), "0000000000000000000000000000000000000000"})
+				return err == nil && len(details) == 1 && details[0].IsOpen, err
+			})
+			got := details[0]
+			require.Equal(t, download.Hash, got.Hash)
+			require.Equal(t, download.Name, got.Name)
+			require.Equal(t, "/downloads/temp", got.Directory)
+			require.Equal(t, "/downloads/temp/"+download.Name, got.BasePath)
+			require.False(t, got.IsMultiFile)
+			require.Equal(t, download.Size, got.Size)
+			require.Equal(t, 1, got.State)
+			require.True(t, got.IsActive)
+			require.False(t, got.Complete)
+		})
+
+		t.Run("tracker announce", func(t *testing.T) {
+			require.NoError(t, client.TrackerAnnounce(ctx, download.Hash))
+		})
+
 		t.Run("delete torrent", func(t *testing.T) {
 			deleteTorrent(t, client, torrent)
 		})
 	})
 
 	t.Run("add with data (stopped)", func(t *testing.T) {
-		label := DLabel.SetValue("test-label")
+		// rTorrent's command parser reads a backslash as an escape and a quote as the end of the value
+		label := DLabel.SetValue(`test-label "quoted" \ slash`)
 		err := client.AddTorrentStopped(ctx, download.Torrent, label)
 		require.NoError(t, err)
 
@@ -252,6 +296,14 @@ func TestRTorrent(t *testing.T) {
 		require.Equal(t, upload.Name, torrent.Name)
 		require.Equal(t, completeDir, torrent.Path)
 		require.True(t, torrent.Completed)
+
+		details, err := client.GetTorrentDetails(ctx, []string{upload.Hash})
+		require.NoError(t, err)
+		require.Len(t, details, 1)
+		require.True(t, details[0].Complete)
+		require.Equal(t, upload.Size, details[0].CompletedBytes)
+		require.Equal(t, completeDir+"/"+upload.Name, details[0].BasePath)
+		require.Zero(t, details[0].Hashing)
 
 		require.NoError(t, env.peer.AddTorrent(ctx, upload.Torrent))
 
